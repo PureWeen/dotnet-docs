@@ -1,0 +1,78 @@
+name: 'OPS status publisher (prototype)'
+
+# Prototype: publish OPS results from the trusted default-branch workflow when
+# the OpenPublishing.Build commit status completes. No pull_request trigger,
+# no fork-controlled workflow, and no artifact handoff.
+on: status
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.sha }}
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    if: >-
+      github.event.context == 'OpenPublishing.Build' &&
+      (github.event.state == 'success' || github.event.state == 'failure' || github.event.state == 'error')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      checks: write
+      pull-requests: read
+      statuses: read
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        env:
+          # Production would allow only learn-build-service-prod[bot]; PureWeen simulates OPS in this test.
+          TRUSTED_CREATORS: 'learn-build-service-prod[bot],PureWeen'
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const sha = context.payload.sha;
+            const trusted = process.env.TRUSTED_CREATORS.split(',');
+
+            // Re-read the status from the API instead of trusting the event payload alone.
+            const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, { owner, repo, ref: sha, per_page: 100 });
+            const latest = statuses.find(s => s.context === 'OpenPublishing.Build');
+            if (!latest || latest.state === 'pending') { core.notice('No completed OPS status.'); return; }
+            if (!trusted.includes(latest.creator?.login)) { core.setFailed(`Untrusted status creator ${latest.creator?.login}`); return; }
+            const reportUrl = new URL(latest.target_url);
+            if (reportUrl.protocol !== 'https:' || reportUrl.hostname !== 'buildapi.docs.microsoft.com') {
+              core.setFailed(`Untrusted report host ${reportUrl.hostname}`); return;
+            }
+
+            const { data: associated } = await github.rest.repos.listPullRequestsAssociatedWithCommit({ owner, repo, commit_sha: sha });
+            const open = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
+            const matched = open.filter(pr => pr.head.sha === sha);
+            core.info(`associated-API PRs=${associated.map(p => p.number)} head-sha-matched PRs=${matched.map(p => p.number)}`);
+            if (matched.length === 0) { core.notice('No open PR has this head SHA; nothing to publish.'); return; }
+
+            const response = await fetch(reportUrl, { redirect: 'error' });
+            const html = await response.text();
+            core.info(`Report HTTP ${response.status}, ${html.length} chars`);
+
+            for (const pr of matched) {
+              const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: pr.number, per_page: 100 });
+              const target = files.find(f => f.patch);
+              await github.rest.checks.create({
+                owner, repo,
+                name: 'OpenPublishing.Build annotations (status prototype)',
+                head_sha: sha,
+                status: 'completed',
+                conclusion: latest.state === 'success' ? 'success' : 'failure',
+                details_url: latest.target_url,
+                output: {
+                  title: `OPS ${latest.state} (via status event)`,
+                  summary: [
+                    `PR #${pr.number} from ${pr.head.repo?.full_name ?? 'deleted repo'}`,
+                    `Status creator: ${latest.creator.login}`,
+                    `listPullRequestsAssociatedWithCommit returned: [${associated.map(p => p.number).join(', ')}]`,
+                    `Report fetch: HTTP ${response.status}, ${html.length} chars`,
+                  ].join('\n\n'),
+                  annotations: target ? [{ path: target.filename, start_line: 1, end_line: 1, annotation_level: 'notice', message: 'Prototype annotation published by the trusted status workflow.' }] : [],
+                },
+              });
+              core.info(`Published check for PR #${pr.number}`);
+            }
